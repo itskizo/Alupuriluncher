@@ -1,0 +1,103 @@
+name: Android APK Build (KyroBot Studio)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle & cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure gradlew is executable
+        run: |
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+          else
+            echo "gradlew not found at repository root" >&2
+            exit 1
+          fi
+
+      - name: Restore or create stable signing keystore
+        id: keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/kyrobot-stable.keystore
+          key: kyrobot-apk-keystore-v1-${{ github.repository }}
+
+      - name: Provision stable signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > ~/.android/kyrobot-stable.keystore
+          elif [ ! -f ~/.android/kyrobot-stable.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore ~/.android/kyrobot-stable.keystore \
+              -storepass "${KEYSTORE_PASS:-kyrobot-stable-pass}" \
+              -alias "${KEY_ALIAS:-kyrobot}" \
+              -keypass "${KEYSTORE_PASS:-kyrobot-stable-pass}" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=${{ github.repository }}, O=KyroBot Studio, C=US"
+          fi
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Align and sign APK with stable key
+        env:
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          APK_PATH=$(find . -path "*/build/outputs/apk/*" -name "*.apk" ! -name "*unsigned*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find . -path "*/build/outputs/apk/*" -name "*.apk" | head -n 1)
+          fi
+          if [ -z "$APK_PATH" ]; then
+            echo "No APK was produced by assembleDebug" >&2
+            exit 1
+          fi
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          mkdir -p dist-apk
+          SAFE_REPO=$(echo "${{ github.event.repository.name }}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9._-')
+          OUT_APK="dist-apk/${SAFE_REPO}-build-${{ github.run_number }}.apk"
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$APK_PATH" "dist-apk/aligned.apk"
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks ~/.android/kyrobot-stable.keystore \
+            --ks-key-alias "${KEY_ALIAS:-kyrobot}" \
+            --ks-pass "pass:${KEYSTORE_PASS:-kyrobot-stable-pass}" \
+            --key-pass "pass:${KEYSTORE_PASS:-kyrobot-stable-pass}" \
+            --out "$OUT_APK" \
+            "dist-apk/aligned.apk"
+          rm -f "dist-apk/aligned.apk"
+          echo "OUT_APK=$OUT_APK" >> "$GITHUB_ENV"
+
+      - name: Publish APK as GitHub Release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SAFE_BRANCH=$(echo "${{ github.ref_name }}" | tr '/' '-' | tr -cd 'a-zA-Z0-9._-')
+          TAG="apk-${SAFE_BRANCH}-run-${{ github.run_number }}"
+          gh release create "$TAG" "$OUT_APK" \
+            --title "APK Build #${{ github.run_number }} (${{ github.ref_name }})" \
+            --notes "Built from commit ${{ github.sha }} on branch ${{ github.ref_name }} via KyroBot Studio. Signed with a stable keystore so updates install directly over previous builds." \
+            --prerelease \
+            --clobber
