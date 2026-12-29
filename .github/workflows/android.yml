@@ -1,0 +1,85 @@
+name: Spirit Launcher Build
+
+on:
+  push:
+    branches: [ v3_openjdk ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Get LTW (official MojoLauncher/LTW)
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          repo: MojoLauncher/LTW
+          workflow: android.yml
+          workflow_conclusion: success
+          name: output-aar
+          path: app_mojo/libs
+
+      - name: Get Mesa, Freedreno & Zink (official MojoLauncher justicia-h2 release)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mojo_official app_mojo/src/main/jniLibs/arm64-v8a
+          curl -fSL -o /tmp/mojo_official/MojoLauncher-release.apk \
+            "https://github.com/MojoLauncher/MojoLauncher/releases/download/justicia-h2/MojoLauncher-release.apk"
+          unzip -o -j /tmp/mojo_official/MojoLauncher-release.apk \
+            'lib/arm64-v8a/libEGL_mesa.so' \
+            'lib/arm64-v8a/libgallium_dri.so' \
+            'lib/arm64-v8a/libvulkan_freedreno.so' \
+            'lib/arm64-v8a/libdrm.so' \
+            'lib/arm64-v8a/libVkLayer_khronos_timeline_semaphore.so' \
+            -d app_mojo/src/main/jniLibs/arm64-v8a/
+          for lib in libEGL_mesa.so libgallium_dri.so libvulkan_freedreno.so libdrm.so libVkLayer_khronos_timeline_semaphore.so; do
+            test -s "app_mojo/src/main/jniLibs/arm64-v8a/$lib"
+          done
+          ls -lh app_mojo/src/main/jniLibs/arm64-v8a/ app_mojo/libs/
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.5"
+
+      - name: Build arm64-v8a APK (consistent signing key)
+        run: |
+          mkdir -p out
+          gradle :app_mojo:assembleFullRelease -PspiritArm64Only=true --no-daemon
+          cp app_mojo/build/outputs/apk/full/release/app_mojo-full-release.apk out/SpiritLauncher-arm64-v8a.apk
+          sha256sum out/SpiritLauncher-arm64-v8a.apk > out/SpiritLauncher-arm64-v8a.apk.sha256
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpiritLauncher-arm64-v8a
+          path: |
+            out/SpiritLauncher-arm64-v8a.apk
+            out/SpiritLauncher-arm64-v8a.apk.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: spirit-build-${{ github.run_number }}
+          name: Spirit Launcher Build #${{ github.run_number }} (arm64-v8a)
+          body: |
+            Clean arm64-v8a build of Spirit Launcher (`com.anshu5mobile.spiritlauncher`).
+            - Commit: `${{ github.sha }}`
+            - Renderers bundled: LTW, Mesa (Zink + Freedreno/Turnip), GL4ES+ANGLE
+            - Signed with consistent repository key (`app_mojo/debug.keystore`) so updates install cleanly over previous builds.
+          files: |
+            out/SpiritLauncher-arm64-v8a.apk
+            out/SpiritLauncher-arm64-v8a.apk.sha256
