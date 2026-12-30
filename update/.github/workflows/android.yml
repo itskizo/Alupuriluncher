@@ -1,0 +1,195 @@
+name: Android CI
+
+on:
+  push:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Verify no committed keystores exist
+        run: |
+          FOUND=$(find . -path ./.git -prune -o \( -iname '*.keystore' -o -iname '*.jks' -o -iname '*.p12' \) -print)
+          if [ -n "$FOUND" ]; then
+            echo "::error::Committed keystore files found in repo: $FOUND"
+            exit 1
+          fi
+
+      - name: Check for mirrored LTW release in this repo
+        id: ltw_mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view ltw-b8503f8 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Found permanent mirror release ltw-b8503f8; downloading and verifying SHA-256..."
+            mkdir -p "$RUNNER_TEMP/ltw"
+            gh release download ltw-b8503f8 --repo "${{ github.repository }}" \
+              -p "ltw-b8503f8.aar" -p "ltw-b8503f8.aar.sha256" -D "$RUNNER_TEMP/ltw"
+            (cd "$RUNNER_TEMP/ltw" && sha256sum -c ltw-b8503f8.aar.sha256)
+            cp "$RUNNER_TEMP/ltw/ltw-b8503f8.aar" app_mojo/libs/ltw-release.aar
+            echo "mirrored=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Permanent LTW mirror release (ltw-b8503f8) not found yet. Falling back to MojoLauncher/LTW run 49023392262 (expires 2027-03-12). Run 'Mirror Pinned LTW' workflow once to save it permanently."
+            echo "mirrored=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get LTW (pinned MojoLauncher/LTW run 49023392262, commit b8503f8)
+        if: steps.ltw_mirror.outputs.mirrored != 'true'
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          repo: MojoLauncher/LTW
+          # Pinned to the OpenLTW build that CI run #144 used (12 Dec 2026, commit b8503f8509cc8dafb6ec2b909cd4b533bc941062).
+          # Newer LTW builds caused EGL: Failed to find support for OpenGL ES 2.
+          # Strict failure: build MUST fail loudly if LTW download fails or expires.
+          run_id: 49023392262
+          name: output-aar
+          path: app_mojo/libs
+
+      - name: Verify LTW AAR is present and log SHA-256
+        run: |
+          set -euo pipefail
+          LTW_AAR=$(find app_mojo/libs -maxdepth 2 -iname '*ltw*.aar' | head -1)
+          if [ -z "$LTW_AAR" ] || [ ! -s "$LTW_AAR" ]; then
+            echo "::error::LTW AAR missing in app_mojo/libs. Cannot build without LTW."
+            ls -la app_mojo/libs
+            exit 1
+          fi
+          echo "LTW AAR verified: $LTW_AAR"
+          sha256sum "$LTW_AAR"
+
+      - name: Check Mesa AAR availability (no silent skip)
+        id: mesa_check
+        env:
+          HAS_MESA_TOKEN: ${{ secrets.MESA_ACTIONS != '' }}
+        run: |
+          if [ "$HAS_MESA_TOKEN" = "true" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::MojoLauncher/mesa-unified2 is a private repository and no official public standalone mesa-aar release exists. Mesa/Freedreno/Zink AAR is NOT bundled in this build (LTW is bundled; optional legacy Zink is available via MojoLauncher/ZinkPlugin)."
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Get Mesa (only if MESA_ACTIONS secret is configured; fails loudly on error)
+        if: steps.mesa_check.outputs.has_token == 'true'
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          github_token: ${{ secrets.MESA_ACTIONS }}
+          repo: MojoLauncher/mesa-unified2
+          workflow: android.yml
+          workflow_conclusion: success
+          branch: mojo/26.2
+          name: mesa-aar
+          path: app_mojo/libs
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.5"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Create out directory
+        run: mkdir -p out
+
+      - name: Build Unsigned arm64-v8a Release APK (no signing key in Gradle)
+        run: |
+          set -euo pipefail
+          gradle :app_mojo:assembleFullRelease -PspiritAbi=arm64-v8a
+          UNSIGNED="app_mojo/build/outputs/apk/full/release/app_mojo-full-release-unsigned.apk"
+          if [ ! -f "$UNSIGNED" ]; then
+            echo "::error::Expected unsigned APK not found at $UNSIGNED"
+            find app_mojo/build/outputs/apk -type f || true
+            exit 1
+          fi
+          cp "$UNSIGNED" out/spirit-launcher-arm64-v8a-release-unsigned.apk
+          sha256sum out/spirit-launcher-arm64-v8a-release-unsigned.apk > out/spirit-launcher-arm64-v8a-release-unsigned.apk.sha256
+          cat out/spirit-launcher-arm64-v8a-release-unsigned.apk.sha256
+
+      - name: Sign arm64-v8a Release APK (separate final step)
+        id: sign_apk
+        env:
+          SPIRIT_KEYSTORE_BASE64: ${{ secrets.SPIRIT_KEYSTORE_BASE64 }}
+          SPIRIT_KEYSTORE_PASSWORD: ${{ secrets.SPIRIT_KEYSTORE_PASSWORD }}
+          SPIRIT_KEY_ALIAS: ${{ secrets.SPIRIT_KEY_ALIAS }}
+          SPIRIT_KEY_PASSWORD: ${{ secrets.SPIRIT_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SPIRIT_KEYSTORE_BASE64" ] || [ -z "$SPIRIT_KEYSTORE_PASSWORD" ] || [ -z "$SPIRIT_KEY_ALIAS" ] || [ -z "$SPIRIT_KEY_PASSWORD" ]; then
+            echo "::notice::Signing secrets (SPIRIT_KEYSTORE_BASE64, SPIRIT_KEYSTORE_PASSWORD, SPIRIT_KEY_ALIAS, SPIRIT_KEY_PASSWORD) are not all set. Uploading unsigned APK only."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYSTORE_FILE="$RUNNER_TEMP/spirit-release.jks"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+          printf '%s' "$SPIRIT_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+
+          ALIGNED_APK="$RUNNER_TEMP/spirit-launcher-arm64-v8a-aligned.apk"
+          SIGNED_APK="out/spirit-launcher-arm64-v8a-release.apk"
+
+          # Use 16 KB page alignment (-P 16) when supported by build-tools (35+), else -p 4
+          if "$ZIPALIGN" 2>&1 | grep -q -- "-P "; then
+            "$ZIPALIGN" -f -P 16 -v 4 out/spirit-launcher-arm64-v8a-release-unsigned.apk "$ALIGNED_APK" >/dev/null
+          else
+            "$ZIPALIGN" -f -p -v 4 out/spirit-launcher-arm64-v8a-release-unsigned.apk "$ALIGNED_APK" >/dev/null
+          fi
+
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_FILE" \
+            --ks-pass env:SPIRIT_KEYSTORE_PASSWORD \
+            --ks-key-alias "$SPIRIT_KEY_ALIAS" \
+            --key-pass env:SPIRIT_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose --print-certs "$SIGNED_APK" | tee out/signing-cert-fingerprint.txt
+          sha256sum "$SIGNED_APK" > out/spirit-launcher-arm64-v8a-release.apk.sha256
+          cat out/spirit-launcher-arm64-v8a-release.apk.sha256
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed arm64-v8a Release APK
+        if: steps.sign_apk.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spirit-arm64-release-signed
+          path: |
+            out/spirit-launcher-arm64-v8a-release.apk
+            out/spirit-launcher-arm64-v8a-release.apk.sha256
+            out/signing-cert-fingerprint.txt
+
+      - name: Upload Unsigned arm64-v8a Release APK (when signing secrets not yet set)
+        if: steps.sign_apk.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spirit-arm64-release-unsigned
+          path: |
+            out/spirit-launcher-arm64-v8a-release-unsigned.apk
+            out/spirit-launcher-arm64-v8a-release-unsigned.apk.sha256
