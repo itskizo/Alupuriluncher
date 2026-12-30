@@ -1,0 +1,6 @@
+# Delete List (All Phases Update)
+# Remove these tracked keystore files from spirit-ui-144:
+
+app_mojo/debug.keystore
+app_mojo/mojo_release_next.jks
+app_mojo/mojo_upload_next.jks

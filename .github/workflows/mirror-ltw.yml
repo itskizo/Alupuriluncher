@@ -1,0 +1,53 @@
+name: Mirror Pinned LTW
+
+# One-click manual workflow to permanently archive the pinned OpenLTW AAR
+# (MojoLauncher/LTW run 49023392262, commit b8503f8509cc8dafb6ec2b909cd4b533bc941062)
+# into a GitHub Release on THIS repository before GitHub expires the upstream artifact on 2027-03-12.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download pinned OpenLTW artifact (run 49023392262)
+        uses: dawidd6/action-download-artifact@bf251b5aa9c2f7eeb574a96ee720e24f801b7c11 # v6
+        with:
+          repo: MojoLauncher/LTW
+          run_id: 49023392262
+          name: output-aar
+          path: ltw_out
+
+      - name: Prepare AAR and SHA-256
+        run: |
+          set -euo pipefail
+          AAR=$(find ltw_out -maxdepth 2 -iname '*.aar' | head -1)
+          if [ -z "$AAR" ] || [ ! -s "$AAR" ]; then
+            echo "::error::No .aar file found in downloaded artifact."
+            ls -la ltw_out
+            exit 1
+          fi
+          mkdir -p release_assets
+          cp "$AAR" release_assets/ltw-b8503f8.aar
+          (cd release_assets && sha256sum ltw-b8503f8.aar > ltw-b8503f8.aar.sha256)
+          cat release_assets/ltw-b8503f8.aar.sha256
+
+      - name: Publish permanent GitHub Release (ltw-b8503f8)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view ltw-b8503f8 --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ltw-b8503f8 already exists. Skipping upload to preserve immutability."
+            exit 0
+          fi
+          gh release create ltw-b8503f8 \
+            release_assets/ltw-b8503f8.aar \
+            release_assets/ltw-b8503f8.aar.sha256 \
+            --repo "${{ github.repository }}" \
+            --title "Pinned OpenLTW (b8503f8)" \
+            --notes "Permanent mirror of MojoLauncher/LTW CI run 49023392262 (commit b8503f8509cc8dafb6ec2b909cd4b533bc941062, branch fix/converter, artifact ID 16637991275, upstream ZIP SHA-256 1ef21233a9b8dcf31c5891df7ee779d03490956ffbee20728f0801102aaf1144). Mirrored before upstream artifact expiry (2027-03-12). Licensed under LGPL-3.0."

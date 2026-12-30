@@ -1,0 +1,21 @@
+/.gradle
+/build
+/*/build
+app_mojo/src/main/assets/components/jre
+/app_mojo/src/main/assets/components/jre-new/
+/app_mojo/src/main/assets/components/jre-21/
+local.properties
+.idea/
+app_mojo/.cxx/
+.vs/
+/curseforge_key.txt
+/app_mojo/libs/ltw-release.aar
+/tools/spirit-fps-agent/out/
+/tools/spirit-nametag/out/
+
+# Spirit release & debug keys (never commit any keystore)
+*.jks
+*.keystore
+*.p12
+*.pk8
+keystore.properties
